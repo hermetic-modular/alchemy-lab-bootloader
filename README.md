@@ -1,9 +1,24 @@
-# Daisy Bootloader
+# Daisy Bootloader — Alchemy Lab V2
 
 ## Summary
 
-The Daisy Bootloader is an application that runs on the Daisy Seed, Seed2 DFM,
-and PatchSM boards.
+This is the Alchemy Lab V2 fork of the electro-smith Daisy Bootloader.
+It runs on the Daisy Seed (STM32H750IB) mounted on the Alchemy Lab V2
+mainboard and enumerates as `Alchemy Lab` over USB DFU.
+
+The only divergence from upstream is the bootloader's LED feedback
+animation: while the DFU window is open, all 102 WS2812 LEDs on the V2
+chain are driven from PD11 (D26) via **TIM6 update → DMA1_Stream7 →
+GPIOD->BSRR**, spinning a single warm-white pixel around each of the
+six pot rings. See [`shared/alchemy_leds.cpp`](shared/alchemy_leds.cpp)
+for the driver and [`bootloader/boot_linker.lds`](bootloader/boot_linker.lds)
+for the `.d2_bss` section that holds the 32 KB BSRR cell buffer in
+RAM_D2 (0x30008000+).
+
+V1 (which targeted PC9 / TIM3_CH4) lives at
+[justifiedfalsebeliefs/DaisyBootloader-AlchemyLabV1](https://github.com/justifiedfalsebeliefs/DaisyBootloader-AlchemyLabV1)
+and is added as the `v1` git remote.
+
 The program allows for firmware updates in a few ways:
 
 - USB DFU on either the Daisy's built-in USB port, or an external port

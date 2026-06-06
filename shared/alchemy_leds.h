@@ -2,13 +2,17 @@
 #include <cstdint>
 #include "stm32h7xx_hal.h"
 
-// Bootloader LED animation for Alchemy Lab V1.
+// Bootloader LED animation for Alchemy Lab V2.
 // Drives the 102-LED WS2812 chain (6 pot rings × 16 + 6 button LEDs)
-// via TIM3_CH4 (PC9, AF2) + DMA1_Stream7.
+// on PD11 via TIM6 update → DMA1_Stream7 → GPIOD->BSRR.
 //
-// Clock assumptions (libDaisy 480 MHz config):
-//   SYSCLK=480 → HCLK÷2=240 → APB1÷2=120 → TIM3=2×120=240 MHz
-//   ARR=299 → 800 kHz WS2812 protocol
+// V2 routes the LED data line to PD11, which has no TIM PWM channel
+// on the STM32H7. The V1 TIM3_CH4 + DMA-to-CCR approach doesn't port,
+// so this driver uses the canonical alternative: timer-clocked DMA
+// writes into GPIOD->BSRR, with each WS2812 bit encoded as 3 sub-cells
+// at 2.4 MHz (1.25 µs per bit).
+//
+// Chain order is unchanged from V1; see kRingStart in alchemy_leds.cpp.
 
 namespace alchemy {
 

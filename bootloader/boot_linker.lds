@@ -193,6 +193,20 @@ SECTIONS
 		PROVIDE(__sram1_bss_end__ = _esram1_bss);
 	} > RAM_D2_DMA
 
+	.d2_bss (NOLOAD) :
+	{
+		. = ALIGN(32);
+		_sd2_bss = .;
+
+		PROVIDE(__d2_bss_start__ = _sd2_bss);
+		*(.d2_bss)
+		*(.d2_bss*)
+		. = ALIGN(4);
+		_ed2_bss = .;
+
+		PROVIDE(__d2_bss_end__ = _ed2_bss);
+	} > RAM_D2
+
 	/*
 	.sdram_text :
 	{

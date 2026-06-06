@@ -4,36 +4,71 @@
 #include <cstring>
 
 // ──────────────────────────────────────────────────────────────────────────────
-// Constants
+// V2 LED driver — TIM6 update → DMA1_Stream7 → GPIOD->BSRR.
+//
+// PD11 has no TIM PWM channel on the STM32H7, so the V1 TIM3_CH4-to-CCR
+// PWM approach doesn't port. We encode each WS2812 bit as 3 sub-cells at
+// 2.4 MHz (417 ns each), with each sub-cell written by DMA as a 32-bit
+// BSRR word:
+//
+//      cell 0      cell 1       cell 2
+//    ┌────────┬──────────────┬────────┐
+//    │  HIGH  │ HIGH(1)/LOW(0)│  LOW  │
+//    └────────┴──────────────┴────────┘
+//
+//   "0" pulse = 417 ns  (spec T0H 200–500 ns ✓)
+//   "1" pulse = 833 ns  (spec T1H 580–1000 ns ✓)
+//
+// Bit period = 3 × 417 ns = 1.25 µs (800 kHz wire rate).
+//
+// Daisy Seed clock tree (libDaisy 480 MHz config):
+//   SYSCLK=480 → HCLK÷2=240 → APB1÷2=120 → TIMx_kernel=2×120=240 MHz
+//   ARR = 240/2.4 − 1 = 99 → 2.4 MHz update rate.
+//
+// SCB_DisableDCache() is called in main(), so the cell buffer in RAM_D2
+// (0x30008000+) is accessed through cache-bypass paths — no manual flush
+// needed.
 // ──────────────────────────────────────────────────────────────────────────────
 
-// TIM3 at 240 MHz (SYSCLK=480→HCLK÷2=240→APB1÷2=120→TIM3=2×120=240 MHz)
-// 800 kHz WS2812: period=300 ticks
-static constexpr uint32_t kPeriod = 300;
-static constexpr uint32_t kBit0   = 96;   // 32 % → T0H ≈ 400 ns
-static constexpr uint32_t kBit1   = 192;  // 64 % → T1H ≈ 800 ns
+// Bit encoding
+static constexpr uint32_t kSubCellHz      = 2400000u; // 3 × 800 kHz
+static constexpr uint32_t kBitsPerLed     = 24u;
+static constexpr uint32_t kSubCellsPerBit = 3u;
 
+// Reset latch: 720 cells × 417 ns ≈ 300 µs (WS2812B min: 280 µs).
+static constexpr uint16_t kLatchCells = 720u;
+
+// LED frame
 static constexpr uint16_t kNumLeds   = 102;
-static constexpr uint16_t kResetLen  = 50;
-static constexpr uint16_t kDmaBufLen = kNumLeds * 24u + kResetLen;  // 2498
+static constexpr uint32_t kDmaBufLen = kNumLeds * kBitsPerLed * kSubCellsPerBit
+                                       + kLatchCells;  // 8064
 
-// Ring chain-start indices from kAlchemyLabV1Layout
-static constexpr uint8_t kRingStart[6] = {69, 86, 52, 35, 17, 0};
-static constexpr uint8_t kLedsPerRing  = 16;
-static constexpr uint8_t kNumRings     = 6;
-static constexpr uint32_t kRevMs       = 2000;
+// Ring chain-start indices — identical between V1 and V2 (see
+// alchemy_lab_v2_layout.h chain map).
+static constexpr uint8_t  kRingStart[6] = {69, 86, 52, 35, 17, 0};
+static constexpr uint8_t  kLedsPerRing  = 16;
+static constexpr uint8_t  kNumRings     = 6;
+static constexpr uint32_t kRevMs        = 2000;
 
 // Warm-white at ~5 % brightness, WS2812 GRB order
 static constexpr uint8_t kColG = 5, kColR = 10, kColB = 2;
 
+// PD11 BSRR encodings
+static constexpr uint32_t kBsrrHigh = (1u << 11);
+static constexpr uint32_t kBsrrLow  = (1u << 11) << 16;
+static constexpr uint32_t kBsrrNoOp = 0u;
+
 // ──────────────────────────────────────────────────────────────────────────────
-// State (file-scope to avoid class overhead)
+// State
 // ──────────────────────────────────────────────────────────────────────────────
 
-static uint8_t  s_frame[kNumLeds * 3];
+static uint8_t s_frame[kNumLeds * 3];
 
-// DMA buffer in D2 RAM so DMA1 can reach it without going through AXI.
-static uint32_t s_dma_buf[kDmaBufLen] __attribute__((section(".sram1_bss")));
+// 32 KB cell buffer in RAM_D2 (256 KB region at 0x30008000). DMA1 reaches it
+// directly via the AHB bus. Cache-line-aligned for future-proofing even though
+// D-cache is disabled in the bootloader.
+static uint32_t s_dma_buf[kDmaBufLen]
+    __attribute__((aligned(32), section(".d2_bss")));
 
 static DMA_HandleTypeDef s_hdma;
 static volatile bool     s_busy;
@@ -42,18 +77,41 @@ static volatile bool     s_busy;
 // Internal helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
-static void OnDmaComplete(DMA_HandleTypeDef*) { s_busy = false; }
+static void OnDmaComplete(DMA_HandleTypeDef*) {
+    // Stop TIM6's DMA requests so the next Update event doesn't fire a stale
+    // transfer into the now-disabled stream.
+    TIM6->DIER &= ~TIM_DIER_UDE;
+    TIM6->CR1  &= ~TIM_CR1_CEN;
+    // Final cell already drove the pin low; reassert for safety.
+    GPIOD->BSRR = kBsrrLow;
+    s_busy = false;
+}
 
 static void BuildDmaBuf() {
-    uint16_t idx = 0;
+    uint32_t* dst = s_dma_buf;
     for (uint16_t led = 0; led < kNumLeds; ++led) {
         for (int b = 0; b < 3; ++b) {
             uint8_t val = s_frame[led * 3 + b];
-            for (int bit = 7; bit >= 0; --bit)
-                s_dma_buf[idx++] = (val >> bit) & 1u ? kBit1 : kBit0;
+            for (int bit = 7; bit >= 0; --bit) {
+                const bool one = (val >> bit) & 1u;
+                *dst++ = kBsrrHigh;
+                *dst++ = one ? kBsrrNoOp : kBsrrLow;
+                *dst++ = kBsrrLow;
+            }
         }
     }
-    while (idx < kDmaBufLen) s_dma_buf[idx++] = 0u;
+    for (uint16_t i = 0; i < kLatchCells; ++i)
+        *dst++ = kBsrrNoOp;  // pin stays low from last data cell
+}
+
+// TIM6 lives on the APB1 timer kernel — same domain as V1's TIM3.
+static uint32_t TimerKernelHz() {
+    const uint32_t pclk1   = HAL_RCC_GetPCLK1Freq();
+    const uint32_t d2ppre1 = (RCC->D2CFGR & RCC_D2CFGR_D2PPRE1)
+                              >> RCC_D2CFGR_D2PPRE1_Pos;
+    const uint32_t mult    = (d2ppre1 < 4u) ? 1u : 2u;
+    const uint32_t hz      = pclk1 * mult;
+    return hz ? hz : 240000000u;  // fall back to expected Daisy default
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -69,36 +127,33 @@ void LedInit() {
     s_busy = false;
 
     // ── Clocks ────────────────────────────────────────────────────────────────
-    __HAL_RCC_TIM3_CLK_ENABLE();
+    __HAL_RCC_TIM6_CLK_ENABLE();
     __HAL_RCC_DMA1_CLK_ENABLE();
-    __HAL_RCC_GPIOC_CLK_ENABLE();
+    __HAL_RCC_GPIOD_CLK_ENABLE();
 
-    // ── PC9 → TIM3_CH4 AF2 ───────────────────────────────────────────────────
-    // HAL_GPIO_Init is already in the binary via libDaisy GPIO usage.
+    // ── PD11 plain push-pull output ──────────────────────────────────────────
     GPIO_InitTypeDef gpio{};
-    gpio.Pin       = GPIO_PIN_9;
-    gpio.Mode      = GPIO_MODE_AF_PP;
-    gpio.Pull      = GPIO_NOPULL;
-    gpio.Speed     = GPIO_SPEED_FREQ_HIGH;
-    gpio.Alternate = GPIO_AF2_TIM3;
-    HAL_GPIO_Init(GPIOC, &gpio);
+    gpio.Pin   = GPIO_PIN_11;
+    gpio.Mode  = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull  = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+    HAL_GPIO_Init(GPIOD, &gpio);
+    // Idle low so the chain stays in reset until the first frame.
+    GPIOD->BSRR = kBsrrLow;
 
-    // ── TIM3 via direct registers — avoids pulling in the HAL TIM module ─────
-    // CH4 = PWM Mode 1 (high while CNT < CCR4); Update event drives DMA.
-    TIM3->CR1   = 0;
-    TIM3->PSC   = 0;
-    TIM3->ARR   = kPeriod - 1u;            // 299 → 800 kHz
-    TIM3->CCR4  = 0;
-    TIM3->CCMR2 = 6u << TIM_CCMR2_OC4M_Pos; // PWM Mode 1, CC4S=output
-    TIM3->CCER  = TIM_CCER_CC4E;             // CH4 output enable, active-high
-    TIM3->DIER  = TIM_DIER_UDE;              // DMA request on Update event
-    TIM3->EGR   = TIM_EGR_UG;               // Apply PSC/ARR immediately
-    TIM3->CR1   = TIM_CR1_CEN;              // Run counter
+    // ── TIM6 via direct registers — avoids pulling in the HAL TIM module ─────
+    // TIM6 is a basic timer (no CC channels); Update event drives DMA.
+    const uint32_t period =
+        (TimerKernelHz() + (kSubCellHz / 2u)) / kSubCellHz;
+    TIM6->CR1  = 0;
+    TIM6->PSC  = 0;
+    TIM6->ARR  = period - 1u;
+    TIM6->DIER = 0;             // DMA disabled until first Show()
+    TIM6->EGR  = TIM_EGR_UG;    // Apply PSC/ARR immediately
 
-    // ── DMA1_Stream7 → DMAMUX TIM3_UP (request 27) ───────────────────────────
-    // HAL_DMA_Init and HAL_DMA_Start_IT are already in the binary via SAI DMA.
+    // ── DMA1_Stream7 → DMAMUX TIM6_UP ────────────────────────────────────────
     s_hdma.Instance                 = DMA1_Stream7;
-    s_hdma.Init.Request             = DMA_REQUEST_TIM3_UP;
+    s_hdma.Init.Request             = DMA_REQUEST_TIM6_UP;
     s_hdma.Init.Direction           = DMA_MEMORY_TO_PERIPH;
     s_hdma.Init.PeriphInc           = DMA_PINC_DISABLE;
     s_hdma.Init.MemInc              = DMA_MINC_ENABLE;
@@ -110,7 +165,7 @@ void LedInit() {
     HAL_DMA_Init(&s_hdma);
 
     s_hdma.XferCpltCallback  = OnDmaComplete;
-    s_hdma.XferErrorCallback = nullptr;
+    s_hdma.XferErrorCallback = OnDmaComplete;  // treat error as end-of-frame
 
     HAL_NVIC_SetPriority(DMA1_Stream7_IRQn, 1, 0);
     HAL_NVIC_EnableIRQ(DMA1_Stream7_IRQn);
@@ -131,12 +186,25 @@ void LedUpdate(uint32_t t_ms) {
     }
 
     BuildDmaBuf();
+
+    // Reset TIM6 to a known phase before each transmit. Without this, the
+    // counter's residual count delays the first BSRR write by an arbitrary
+    // fraction of a sub-cell, producing a truncated first WS2812 bit and a
+    // flickery LED 0.
+    TIM6->CR1 = 0;
+    TIM6->CNT = 0;
+
     s_busy = true;
-    // Write each DMA value to TIM3->CCR4; the Update event (800 kHz) clocks it.
-    HAL_DMA_Start_IT(&s_hdma,
-                     reinterpret_cast<uint32_t>(s_dma_buf),
-                     reinterpret_cast<uint32_t>(&TIM3->CCR4),
-                     kDmaBufLen);
+    if (HAL_DMA_Start_IT(&s_hdma,
+                         reinterpret_cast<uint32_t>(s_dma_buf),
+                         reinterpret_cast<uint32_t>(&GPIOD->BSRR),
+                         kDmaBufLen) != HAL_OK) {
+        s_busy = false;
+        return;
+    }
+
+    TIM6->DIER |= TIM_DIER_UDE;
+    TIM6->CR1  |= TIM_CR1_CEN;
 }
 
 } // namespace alchemy
