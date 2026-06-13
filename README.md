@@ -1,10 +1,16 @@
-# Daisy Bootloader — Alchemy Lab V2
+# Daisy Bootloader — Alchemy Lab
 
 ## Summary
 
-This is the Alchemy Lab V2 fork of the electro-smith Daisy Bootloader.
+This is the Alchemy Lab V2 fork of the electrosmith Daisy Bootloader 
+by Hermetic Modular for the Hermetic Modular Alchemy Lab Eurorack 
+platform. V2 is the production version of the module.
 It runs on the Daisy Seed2 DFM (STM32H750IB) mounted on the Alchemy Lab
 V2 mainboard and enumerates as `Alchemy Lab` over USB DFU.
+
+**Your Alchemy Lab ships with this installed.** You don't need to change
+or adjust any of this unless you have a particular reason. Standard
+user firmwares live with the Alchemy SDK, not here.
 
 Divergences from upstream:
 
@@ -31,10 +37,6 @@ Divergences from upstream:
    and [`bootloader/boot_linker.lds`](bootloader/boot_linker.lds) for
    the `.d2_bss` section that holds the 32 KB BSRR cell buffer in
    RAM_D2 (0x30008000+).
-
-V1 (which targeted PC9 / TIM3_CH4) lives at
-[justifiedfalsebeliefs/DaisyBootloader-AlchemyLabV1](https://github.com/justifiedfalsebeliefs/DaisyBootloader-AlchemyLabV1)
-and is added as the `v1` git remote.
 
 The program allows for firmware updates in a few ways:
 
@@ -105,7 +107,7 @@ the bootloader
 The `.vscode/` directory contains tasks for building the default configuration,
 and debug configurations for the bootloader and examples.
 
-When attempting to debug applications running on the bootloader, it is important to progarm the Daisy with the example using supported bootloader methods prior to attempting to launch the debugger.
+When attempting to debug applications running on the bootloader, it is important to program the Daisy with the example using supported bootloader methods prior to attempting to launch the debugger.
 At this time, the debug launch commands _do not_ program the application into the Daisy's QSPI flash, meaning the debugger may attach to out-dated, or incorrect firmware if the binary is not loaded through the bootloader first.
 
 

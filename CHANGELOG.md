@@ -1,6 +1,6 @@
 # Changelog
 
-## v6.5.0 — Alchemy Lab V2 fork
+## v6.5.0 — Alchemy Lab fork
 
 * DFU is now served on the Seed2 DFM's external USB pins (PB14/PB15,
   USB1 OTG_HS in FS mode) by default, matching the Alchemy Lab V2
