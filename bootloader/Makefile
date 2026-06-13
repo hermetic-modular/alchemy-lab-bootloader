@@ -4,57 +4,50 @@ PROJECT_NAME = dsy_bootloader
 VERSION_MAJ=6
 VERSION_MIN=5
 
-# Modification flag for using external USB port as DFU
-#C_DEFS += -DDSY_DFU_USE_EXT_USB=1
-# Modify default boot timeout
-#C_DEFS += -DDSY_BOOT_TIMEOUT_MS=200
+# ──────────────────────────────────────────────────────────────────────
+# Alchemy Lab V2 build configuration
+#
+# The V2 front-panel USB-C port is wired to the Seed2 DFM's external
+# USB pins (PB14/PB15 = USB1 OTG_HS in FS mode), so DFU is served on
+# the HS peripheral ("extdfu") by default. Build with
+# DSY_DFU_USE_EXT_USB=0 to serve DFU on the Seed2 DFM's onboard
+# micro-USB (PA11/PA12, "intdfu") for bench work instead. USB-drive
+# firmware loading is only available in intdfu builds — the USB host
+# stack needs the external pins.
+DSY_DFU_USE_EXT_USB ?= 1
 
-## THIS MIGHT WORK ON MAC.. BUT ITS GIVING ME A REAL HARD TIME ON WINDOWS :(
-## Instead we have a `build_release.sh` script that will do this for
-## us in the root of the workspace.
+# Grace window (ms) before the bootloader jumps to the application.
+# Pressing B3 (or the BOOT pin) inside the window latches DFU mode
+# until the next reset.
+DSY_BOOT_TIMEOUT_MS ?= 2000
 
-# .PHONY: all
-# all:
-# 	@echo "Building"
+ifeq ($(DSY_DFU_USE_EXT_USB),1)
+USB_VARIANT = extdfu
+else
+USB_VARIANT = intdfu
+endif
 
-# release:
-#   @mkdir -p dist/
-# 	@echo "Building internal DFU 2000ms..."
-# 	@$(MAKE) clean
-# 	@$(MAKE) all EXTRA_C_DEFS="" TARGET_SUFFIX="-intdfu-2000ms"
-#   @$(CP) "./build/$(TARGET).bin" dist/
-#   @echo "Building internal DFU 10ms..."
-#   @$(MAKE) clean
-#   @$(MAKE) all EXTRA_C_DEFS="-DDSY_BOOT_TIMEOUT_MS=10" TARGET_SUFFIX="-intdfu-10ms"
-#   @$(CP) "build/$(TARGET).bin" dist/
-#   @echo "Building external DFU 2000ms..."
-#   @$(MAKE) clean
-#   @$(MAKE) all EXTRA_C_DEFS="-DDSY_BOOT_TIMEOUT_MS=2000 -DDSY_DFU_USE_EXT_USB" TARGET_SUFFIX="-extdfu-2000ms"
-#   @$(CP) "build/$(TARGET).bin" dist/
-#   @echo "Building external DFU 10ms..."
-#   @$(MAKE) clean
-#   @$(MAKE) all EXTRA_C_DEFS="-DDSY_BOOT_TIMEOUT_MS=10 -DDSY_DFU_USE_EXT_USB" TARGET_SUFFIX="-extdfu-10ms"
-#   @$(CP) "build/$(TARGET).bin" dist/
+C_DEFS += -DDSY_DFU_USE_EXT_USB=$(DSY_DFU_USE_EXT_USB)
+C_DEFS += -DDSY_BOOT_TIMEOUT_MS=$(DSY_BOOT_TIMEOUT_MS)
 
-## Instead we'll just do these gross comment blocks..
-
+# Ad-hoc extra defines (e.g. custom USB descriptor strings — see README).
 EXTRA_C_DEFS ?=
-TARGET_SUFFIX ?=
+C_DEFS += $(EXTRA_C_DEFS)
 
-TARGET = dsy_bootloader_v$(VERSION_MAJ)_$(VERSION_MIN)${TARGET_SUFFIX}
+TARGET_SUFFIX ?= -alchemyv2-$(USB_VARIANT)-$(DSY_BOOT_TIMEOUT_MS)ms
+
+TARGET = dsy_bootloader_v$(VERSION_MAJ)_$(VERSION_MIN)$(TARGET_SUFFIX)
+
+# See ci/build_release.sh for building the distributable variants.
 
 # Sources
 CPP_SOURCES = main.cpp \
 $(wildcard ../shared/*.cpp)
-#$(wildcard src/*.cpp)
-
-# moved bootloader related files into the shared/ dir so other "custom" bootloaders are easier to manage..
-#$(wildcard src/*.cpp)
 
 USE_FATFS = 1
 
 C_INCLUDES = -Isrc \
-						 -I../shared
+             -I../shared
 
 C_SOURCES += \
 ../cube_dfu/Middlewares/ST/STM32_USB_Device_Library/Class/DFU/Src/usbd_dfu.c \
@@ -65,15 +58,11 @@ C_INCLUDES += \
 -I../cube_dfu/Middlewares/ST/STM32_USB_Device_Library/Class/DFU/Inc \
 -I../cube_dfu/USB_DEVICE/App
 
-C_INCLUDES += $(EXTRA_C_DEFS)
-
 LDSCRIPT = boot_linker.lds
 
 # WARNING -- an opt of -O3 causes the jump to fail and makes USB connectivity unreliable
 OPT = -Os
 DEBUG=1
-
-# CFLAGS += -DUSBD_SUPPORT_USER_STRING_DESC=1
 
 # Library Locations
 LIBDAISY_DIR = ../libDaisy

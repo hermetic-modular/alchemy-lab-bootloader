@@ -64,7 +64,7 @@
   */
 
 #ifndef DSY_USB_DESC_MFR_STR
-#define DSY_USB_DESC_MFR_STR "Electrosmith"
+#define DSY_USB_DESC_MFR_STR "Hermetic Modular"
 #endif
 #ifndef DSY_USB_DESC_PRODUCT_STR
 #define DSY_USB_DESC_PRODUCT_STR "Alchemy Lab"

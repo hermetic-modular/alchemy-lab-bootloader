@@ -16,6 +16,29 @@ using namespace daisy;
 #define DSY_BOOT_TIMEOUT_MS 2000
 #endif
 
+namespace {
+// PCA9557PW register map (NXP datasheet). The chip has no address
+// auto-increment, so each register is accessed individually.
+constexpr uint8_t kPca9557RegInput    = 0x00u;
+constexpr uint8_t kPca9557RegOutput   = 0x01u;
+constexpr uint8_t kPca9557RegPolarity = 0x02u;
+constexpr uint8_t kPca9557RegConfig   = 0x03u; // 1 = input, 0 = output
+
+// Known-good boot state, matching the V2 firmware's expander init:
+// every output line driven high (DG411 switches open, MCP4728 LDAC
+// inactive), no input inversion. The Config byte is derived per-call so
+// only the requested button bit is an input.
+constexpr uint8_t kPca9557OutputBoot   = 0xFFu;
+constexpr uint8_t kPca9557PolarityBoot = 0x00u;
+
+constexpr uint32_t kExpanderI2cTimeoutMs   = 5u; // per-transaction timeout
+// I²C poll rate-limit. 1 ms gives an 8-sample debounce window of ~8 ms,
+// matching the old on-MCU stay buttons (debounced at the 1 ms audio-block
+// rate) so "hold through power-on" still latches inside short grace
+// windows like the -10ms build variant.
+constexpr uint32_t kExpanderPollIntervalMs = 1u;
+} // namespace
+
 uint32_t daisy::startup_process(QSPIHandle::Config* ext_qspi_cfg)
 {
   // Enable backup SRAM
@@ -147,11 +170,122 @@ Bootloader::Result Bootloader::Init(QSPIHandle& qspi, Pin led_pin, Pin btn_pin, 
   }
 
   boot_button_pressed_ = false;
+  num_stay_buttons_ = 0;
+  has_expander_stay_ = false;
+  expander_debounce_ = 0xFFu; // released (active-low: 1 = not pressed)
+  expander_pressed_ = false;
   downloading_binary_ = false;
 
   state_ = State::CHECK_SD;
 
   return Result::OK;
+}
+
+Bootloader::Result Bootloader::AddStayButton(Pin pin, Switch::Polarity polarity, Switch::Pull pull)
+{
+  if (!pin.IsValid() || num_stay_buttons_ >= kMaxStayButtons)
+    return Result::ERR;
+
+  stay_buttons_[num_stay_buttons_].Init(pin, 0.f, Switch::TYPE_MOMENTARY, polarity, pull);
+  num_stay_buttons_++;
+
+  return Result::OK;
+}
+
+Bootloader::Result Bootloader::AddExpanderStayButton(Pin scl, Pin sda, uint8_t address, uint8_t io_bit)
+{
+  has_expander_stay_ = false;
+
+  if (!scl.IsValid() || !sda.IsValid() || io_bit > 7)
+    return Result::ERR;
+
+  I2CHandle::Config cfg;
+  cfg.periph         = I2CHandle::Config::Peripheral::I2C_1;
+  cfg.speed          = I2CHandle::Config::Speed::I2C_400KHZ;
+  cfg.mode           = I2CHandle::Config::Mode::I2C_MASTER;
+  cfg.pin_config.scl = scl;
+  cfg.pin_config.sda = sda;
+
+  if (expander_i2c_.Init(cfg) != I2CHandle::Result::OK)
+    return Result::ERR;
+
+  // Put the expander in its known-good state: the requested bit an input,
+  // every other line a driven output held high. A failed ACK here means
+  // the expander isn't present/reachable, so leave the feature disabled.
+  const uint8_t config_boot = static_cast<uint8_t>(1u << io_bit);
+  const uint8_t writes[3][2] = {
+    {kPca9557RegOutput,   kPca9557OutputBoot},
+    {kPca9557RegPolarity, kPca9557PolarityBoot},
+    {kPca9557RegConfig,   config_boot},
+  };
+  for (auto &w : writes)
+  {
+    uint8_t buf[2] = {w[0], w[1]};
+    if (expander_i2c_.TransmitBlocking(address, buf, 2, kExpanderI2cTimeoutMs)
+        != I2CHandle::Result::OK)
+      return Result::ERR;
+  }
+
+  expander_addr_      = address;
+  expander_io_bit_    = io_bit;
+  expander_debounce_  = 0xFFu; // released
+  expander_pressed_   = false;
+  expander_poll_tick_ = System::GetNow();
+  has_expander_stay_  = true;
+
+  return Result::OK;
+}
+
+void Bootloader::PollExpanderStayButton()
+{
+  if (!has_expander_stay_)
+    return;
+
+  // LoopProcess() can spin far faster than our 1 ms sample cadence, so
+  // rate-limit the I²C traffic. Eight consistent samples (~8 ms) latch a
+  // deliberate press.
+  uint32_t now = System::GetNow();
+  if (now - expander_poll_tick_ < kExpanderPollIntervalMs)
+    return;
+  expander_poll_tick_ = now;
+
+  // Read the PCA9557 input register. We deliberately do NOT use
+  // I2CHandle::ReadDataAtAddress() here: this libDaisy revision forgets
+  // the 7-bit→8-bit address shift in that one method (it hands the
+  // unshifted address to HAL_I2C_Mem_Read), so it would talk to the wrong
+  // device and the expander would never ACK. TransmitBlocking() and
+  // ReceiveBlocking() shift correctly — so set the command byte to the
+  // input register, then read one byte back. The explicit pointer write
+  // is required because AddExpanderStayButton() left the command register
+  // pointing at the config register (its last write).
+  uint8_t reg = 0xFFu;            // default to "released" if I²C fails
+  uint8_t cmd = kPca9557RegInput; // 0x00
+  if (expander_i2c_.TransmitBlocking(expander_addr_, &cmd, 1, kExpanderI2cTimeoutMs)
+      != I2CHandle::Result::OK)
+    return;
+  if (expander_i2c_.ReceiveBlocking(expander_addr_, &reg, 1, kExpanderI2cTimeoutMs)
+      != I2CHandle::Result::OK)
+    return;
+
+  // Active-low input with an external pull-up: a pressed button reads 0.
+  const bool sample_high = (reg & (1u << expander_io_bit_)) != 0u;
+  expander_debounce_
+      = static_cast<uint8_t>((expander_debounce_ << 1) | (sample_high ? 1u : 0u));
+
+  // Eight consecutive samples agree -> settled state; otherwise hold.
+  const bool was_pressed = expander_pressed_;
+  if (expander_debounce_ == 0x00u)
+    expander_pressed_ = true;
+  else if (expander_debounce_ == 0xFFu)
+    expander_pressed_ = false;
+
+  // Rising edge latches DFU mode until reset, exactly like the on-MCU
+  // stay buttons handled in AudioProcess().
+  if (expander_pressed_ && !was_pressed)
+  {
+    boot_button_pressed_ = true;
+    do_happy_            = true;
+  }
 }
 
 Bootloader::Result Bootloader::IoInit()
@@ -395,16 +529,39 @@ void Bootloader::AudioProcess(AudioHandle::InputBuffer in, AudioHandle::OutputBu
   ManageLed();
 
   boot_button_.Debounce();
+  bool stay_pressed = boot_button_.RisingEdge();
 
-  if (boot_button_.RisingEdge())
+  for (size_t i = 0; i < num_stay_buttons_; i++)
+  {
+    stay_buttons_[i].Debounce();
+    stay_pressed |= stay_buttons_[i].RisingEdge();
+  }
+
+  if (stay_pressed)
   {
     boot_button_pressed_ = true;
     do_happy_ = true;
   }
 }
 
+Bootloader::UiState Bootloader::GetUiState()
+{
+  if (do_error_)
+    return UiState::FAULT;
+  if (downloading_binary_ || (dfu_initialized_ && dfu.GetDfuInitiated()))
+    return UiState::UPDATING;
+  if (boot_button_pressed_ || timeout_ == UINT32_MAX)
+    return UiState::ARMED;
+  return UiState::GRACE;
+}
+
 void Bootloader::LoopProcess()
 {
+  // Poll the off-MCU (I²C expander) stay button here in the main loop
+  // rather than the audio ISR, so the blocking I²C read never stalls the
+  // audio callback. No-op unless AddExpanderStayButton() succeeded.
+  PollExpanderStayButton();
+
   // Always run this loop -- it will be no-op if the dfu is not busy
   dfu.ProcessIoRequests();
 

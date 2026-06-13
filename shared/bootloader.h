@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include "daisy_seed.h"
+#include "per/i2c.h"
 #include "dfu.h"
 #include "fatfs.h"
 
@@ -71,6 +72,57 @@ class Bootloader
      */
     Result IoInit();
 
+    /** Registers an additional momentary button that latches the
+     *  bootloader into DFU mode until the next reset when pressed —
+     *  identical behavior to the BOOT button. Lets a product expose
+     *  "stay in the bootloader" on panel buttons when the BOOT pin
+     *  isn't reachable. Call after Init() and before audio starts.
+     *
+     *  \param pin      GPIO the button is wired to
+     *  \param polarity pressed level (default: pressed = low)
+     *  \param pull     internal pull configuration (default: pull-up)
+     */
+    Result AddStayButton(Pin              pin,
+                         Switch::Polarity polarity = Switch::POLARITY_INVERTED,
+                         Switch::Pull     pull     = Switch::PULL_UP);
+
+    /** Registers an off-MCU "stay in DFU" button that lives on a PCA9557
+     *  I²C GPIO expander rather than an MCU pin — same latching behavior
+     *  as AddStayButton(), but the button is read over I²C.
+     *
+     *  Alchemy Lab V2's B3 is wired this way (PCA9557 input IO6,
+     *  active-low). Registering B3 here — instead of B1/B2 via
+     *  AddStayButton() — leaves the B1+B2 boot chord free to pass through
+     *  to the application, which reads it to enter calibration.
+     *
+     *  Brings up the I²C peripheral and puts the expander in a known state
+     *  (the requested bit an input, every other line a driven output held
+     *  high), then polls the button from LoopProcess(). If the expander
+     *  can't be reached the feature is silently disabled and the
+     *  bootloader runs normally. Call after Init().
+     *
+     *  \param scl     I²C clock pin              (Alchemy Lab V2: PB8)
+     *  \param sda     I²C data pin               (Alchemy Lab V2: PB9)
+     *  \param address PCA9557 7-bit I²C address  (Alchemy Lab V2: 0x18)
+     *  \param io_bit  expander input bit (0..7) the button is wired to
+     *                 (Alchemy Lab V2: 6 = IO6)
+     */
+    Result AddExpanderStayButton(Pin scl, Pin sda, uint8_t address, uint8_t io_bit);
+
+    /** User-facing bootloader state, for driving board-specific
+     *  indicators beyond the single status LED. */
+    enum class UiState
+    {
+      GRACE,    /**< Grace window open; jumps to the app on timeout */
+      ARMED,    /**< Latched in DFU mode until reset (button press or
+                     infinite timeout) */
+      UPDATING, /**< DFU transfer in progress */
+      FAULT,    /**< Error blink sequence active */
+    };
+
+    /** \return the current user-facing bootloader state. */
+    UiState GetUiState();
+
     /** Handles audio and interface related processes. Currently
      *  only updates the LED and button states, but may include
      *  audio-based firmware updating in the future.
@@ -97,6 +149,11 @@ class Bootloader
     Result DeinitDFU();
     void LoadProgramAndJump(uint8_t error_code);
     void ManageLed();
+
+    /** Polls the PCA9557-hosted stay button over I²C (rate-limited) and
+     *  latches DFU mode on a debounced press. No-op until
+     *  AddExpanderStayButton() has succeeded. */
+    void PollExpanderStayButton();
 
     uint32_t FillTargetMemory();
     void ErrorLed();
@@ -165,6 +222,19 @@ class Bootloader
     Switch boot_button_;
     bool boot_button_pressed_;
     bool dfu_initialized_;
+
+    static constexpr size_t kMaxStayButtons = 4;
+    Switch stay_buttons_[kMaxStayButtons];
+    size_t num_stay_buttons_;
+
+    // Off-MCU "stay" button on a PCA9557 I²C expander (Alchemy Lab V2 B3).
+    I2CHandle expander_i2c_;
+    bool      has_expander_stay_;  // true once the expander init succeeds
+    uint8_t   expander_addr_;      // PCA9557 7-bit address
+    uint8_t   expander_io_bit_;    // input bit the button is wired to
+    uint8_t   expander_debounce_;  // 8-sample shift register, bit0 = newest
+    bool      expander_pressed_;   // debounced state, for rising-edge detect
+    uint32_t  expander_poll_tick_; // last poll time (ms), for rate limiting
 
     bool downloading_binary_;
     bool do_error_;

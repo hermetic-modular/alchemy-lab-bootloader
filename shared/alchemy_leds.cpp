@@ -50,8 +50,21 @@ static constexpr uint8_t  kLedsPerRing  = 16;
 static constexpr uint8_t  kNumRings     = 6;
 static constexpr uint32_t kRevMs        = 2000;
 
+// B3 accent chain positions {bottom, top}; lit in kArmed to acknowledge
+// the press that latched DFU mode. B3 is the bootloader's stay button —
+// B1/B2 are deliberately left free for the app's calibration chord.
+static constexpr uint8_t  kAccents[2]   = {16, 33};
+
+// Armed-mode breathe period and fault-mode flash period. The fault
+// period matches ERROR_PERIOD_MS in bootloader.cpp so the panel flashes
+// in step with the seed LED's error blink-count.
+static constexpr uint32_t kBreatheMs    = 2400;
+static constexpr uint32_t kFaultMs      = 200;
+
 // Warm-white at ~5 % brightness, WS2812 GRB order
 static constexpr uint8_t kColG = 5, kColR = 10, kColB = 2;
+// Fault red (GRB)
+static constexpr uint8_t kFaultR = 12;
 
 // PD11 BSRR encodings
 static constexpr uint32_t kBsrrHigh = (1u << 11);
@@ -102,6 +115,47 @@ static void BuildDmaBuf() {
     }
     for (uint16_t i = 0; i < kLatchCells; ++i)
         *dst++ = kBsrrNoOp;  // pin stays low from last data cell
+}
+
+static void SetLed(uint16_t chain, uint8_t g, uint8_t r, uint8_t b) {
+    s_frame[chain * 3 + 0] = g;
+    s_frame[chain * 3 + 1] = r;
+    s_frame[chain * 3 + 2] = b;
+}
+
+// One pixel chasing around each ring, rev_ms per revolution, with the
+// rings phase-staggered.
+static void DrawComet(uint32_t t_ms, uint32_t rev_ms,
+                      uint8_t g, uint8_t r, uint8_t b) {
+    for (uint8_t ring = 0; ring < kNumRings; ++ring) {
+        uint32_t phase_ms = (t_ms + ring * (rev_ms / kNumRings)) % rev_ms;
+        uint8_t  led_off  = static_cast<uint8_t>((phase_ms * kLedsPerRing) / rev_ms);
+        SetLed(kRingStart[ring] + led_off, g, r, b);
+    }
+}
+
+// All rings breathing in unison (triangle wave, up to 2× the comet
+// brightness at the peak), with the B3 accents held steady.
+static void DrawArmed(uint32_t t_ms) {
+    const uint32_t half  = kBreatheMs / 2;
+    const uint32_t phase = t_ms % kBreatheMs;
+    const uint32_t tri   = (phase < half) ? phase : kBreatheMs - phase;
+    const uint8_t  g     = static_cast<uint8_t>((2u * kColG * tri) / half);
+    const uint8_t  r     = static_cast<uint8_t>((2u * kColR * tri) / half);
+    const uint8_t  b     = static_cast<uint8_t>((2u * kColB * tri) / half);
+    for (uint8_t ring = 0; ring < kNumRings; ++ring)
+        for (uint8_t i = 0; i < kLedsPerRing; ++i)
+            SetLed(kRingStart[ring] + i, g, r, b);
+    for (uint8_t accent : kAccents)
+        SetLed(accent, kColG * 2, kColR * 2, kColB * 2);
+}
+
+static void DrawFault(uint32_t t_ms) {
+    if ((t_ms / kFaultMs) & 1u)
+        return;  // off phase — frame already cleared
+    for (uint8_t ring = 0; ring < kNumRings; ++ring)
+        for (uint8_t i = 0; i < kLedsPerRing; ++i)
+            SetLed(kRingStart[ring] + i, 0, kFaultR, 0);
 }
 
 // TIM6 lives on the APB1 timer kernel — same domain as V1's TIM3.
@@ -171,18 +225,24 @@ void LedInit() {
     HAL_NVIC_EnableIRQ(DMA1_Stream7_IRQn);
 }
 
-void LedUpdate(uint32_t t_ms) {
+void LedUpdate(uint32_t t_ms, LedMode mode) {
     if (s_busy) return;
 
     memset(s_frame, 0, sizeof(s_frame));
 
-    for (uint8_t ring = 0; ring < kNumRings; ++ring) {
-        uint32_t phase_ms = (t_ms + ring * (kRevMs / kNumRings)) % kRevMs;
-        uint8_t  led_off  = static_cast<uint8_t>((phase_ms * kLedsPerRing) / kRevMs);
-        uint16_t chain    = kRingStart[ring] + led_off;
-        s_frame[chain * 3 + 0] = kColG;
-        s_frame[chain * 3 + 1] = kColR;
-        s_frame[chain * 3 + 2] = kColB;
+    switch (mode) {
+        case LedMode::kGrace:
+            DrawComet(t_ms, kRevMs, kColG, kColR, kColB);
+            break;
+        case LedMode::kArmed:
+            DrawArmed(t_ms);
+            break;
+        case LedMode::kUpdating:
+            DrawComet(t_ms, kRevMs / 5, kColG * 2, kColR * 2, kColB * 2);
+            break;
+        case LedMode::kFault:
+            DrawFault(t_ms);
+            break;
     }
 
     BuildDmaBuf();

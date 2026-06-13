@@ -1,4 +1,20 @@
-build
+# OS / editor cruft
 .DS_Store
+
+# Build output — NEVER committed; regenerated from source.
+#   bootloader/build/  per-variant dev builds   (make)
+#   dist/              bundled release binaries  (ci/build_release.sh)
+# Flash from whichever you just built; both are always local + fresh.
+build/
+dist/
+
+# Compiler / linker artifacts. Belt-and-suspenders: these only ever
+# appear under build/ or dist/, but this stops a stray one elsewhere
+# from being committed.
 *.o
 *.d
+*.bin
+*.elf
+*.hex
+*.map
+*.lst

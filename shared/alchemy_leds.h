@@ -16,8 +16,22 @@
 
 namespace alchemy {
 
+// Visual states, mapped from Bootloader::UiState in main():
+//   kGrace    — warm-white comet circling each ring (boot grace window)
+//   kArmed    — all rings breathing + B3 accents lit (DFU latched
+//               until reset; waiting for a host to flash)
+//   kUpdating — fast bright comet (DFU transfer in progress)
+//   kFault    — red flash in step with the seed LED error blink
+enum class LedMode : uint8_t {
+    kGrace,
+    kArmed,
+    kUpdating,
+    kFault,
+};
+
 void LedInit();
-void LedUpdate(uint32_t t_ms);  // compute frame + push to DMA (non-blocking)
+// Compute frame + push to DMA (non-blocking).
+void LedUpdate(uint32_t t_ms, LedMode mode = LedMode::kGrace);
 
 // Called by DMA1_Stream7_IRQHandler — do not call directly.
 DMA_HandleTypeDef& LedGetHdma();

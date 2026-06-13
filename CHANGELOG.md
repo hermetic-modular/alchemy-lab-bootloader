@@ -1,5 +1,27 @@
 # Changelog
 
+## v6.5.0 — Alchemy Lab V2 fork
+
+* DFU is now served on the Seed2 DFM's external USB pins (PB14/PB15,
+  USB1 OTG_HS in FS mode) by default, matching the Alchemy Lab V2
+  front-panel USB-C wiring. Build with `DSY_DFU_USE_EXT_USB=0` for the
+  onboard micro-USB instead. Build variables (`DSY_DFU_USE_EXT_USB`,
+  `DSY_BOOT_TIMEOUT_MS`) replace the EXTRA_C_DEFS-only flow, and output
+  binaries are named `dsy_bootloader_v6_5-alchemyv2-<usb>-<timeout>.bin`.
+* `Bootloader::AddExpanderStayButton()`: a panel button can latch the
+  bootloader into DFU mode until the next reset, same as the BOOT
+  button. main() registers Alchemy Lab V2's B3, which lives on the
+  PCA9557 I²C expander (IO6) rather than an MCU pin — so the bootloader
+  brings up I²C1 (PB8/PB9, addr 0x18) to read it. Pressing B3 in the
+  grace window, or holding it through power-on, keeps the module in
+  update mode indefinitely. B1 (PB12) and B2 (PG9) are intentionally
+  left unregistered so the application can use the B1+B2 boot chord to
+  enter calibration. (`AddStayButton()` remains for on-MCU buttons.)
+* `Bootloader::GetUiState()` exposes GRACE / ARMED / UPDATING / FAULT,
+  and the LED panel now renders each state distinctly: warm-white comet
+  (grace), breathing rings with B3 accents lit (armed), fast bright
+  comet (updating), red flash (fault).
+
 ## v6.4.0
 
 * Blocking I/O has been relocated to run outside of the USB Interrupts.
