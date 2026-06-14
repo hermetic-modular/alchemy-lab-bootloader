@@ -67,6 +67,13 @@ DEBUG=1
 # Library Locations
 LIBDAISY_DIR = ../libDaisy
 
+# `make program-boot` flashes the freshly-built bootloader via the STM32
+# ROM DFU (hold BOOT, then reset/power-on to enumerate as 0483:df11).
+# Override libDaisy's default of the stale stock binary bundled under
+# core/, and add a prereq so a clean tree builds first.
+BOOT_BIN = build/$(TARGET).bin
+program-boot: build/$(TARGET).bin
+
 # Core location, and generic Makefile.
 SYSTEM_FILES_DIR = $(LIBDAISY_DIR)/core
 include $(SYSTEM_FILES_DIR)/Makefile
